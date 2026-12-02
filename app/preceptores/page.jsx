@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/context/AuthContext";
 import { PAISES_NACIONALIDAD } from "@/lib/nacionalidades";
+import { buildBoletinRows } from "@/lib/calificacionesHelper";
 import Swal from "sweetalert2";
 import {
   ClipboardCheck,
@@ -146,7 +147,7 @@ export default function PreceptorPage() {
   }, [selectedCurso, fecha]);
 
   useEffect(() => {
-    if (selectedPlanillaCursoId) {
+    if (selectedPlanillaCursoId && activePreceptorTab === "planillas") {
       loadPlanillaConsolidadaData(selectedPlanillaCursoId);
     }
   }, [selectedPlanillaCursoId, activePreceptorTab]);
@@ -173,21 +174,27 @@ export default function PreceptorPage() {
 
   async function loadEstudiantesYAsistencias(cursoId, dateStr) {
     try {
-      let estList = [];
-      const { data: acData } = await supabase
-        .from("alumnos_cursos")
-        .select("estudiante_id, estudiantes(*)")
-        .eq("curso_id", cursoId);
-
-      if (acData && acData.length > 0) {
-        estList = acData.map((item) => item.estudiantes).filter(Boolean);
-      } else {
-        const { data: estDirect } = await supabase
+      const [{ data: acData }, { data: estDirect }, { data: asisData }] = await Promise.all([
+        supabase
+          .from("alumnos_cursos")
+          .select("estudiante_id, estudiantes(*)")
+          .eq("curso_id", cursoId),
+        supabase
           .from("estudiantes")
           .select("*")
           .eq("curso_id", cursoId)
-          .order("apellido");
+          .order("apellido"),
+        supabase
+          .from("asistencias")
+          .select("estudiante_id, estado")
+          .eq("curso_id", cursoId)
+          .eq("fecha", dateStr)
+      ]);
 
+      let estList = [];
+      if (acData && acData.length > 0) {
+        estList = acData.map((item) => item.estudiantes).filter(Boolean);
+      } else {
         estList = estDirect || [];
       }
 
@@ -197,12 +204,6 @@ export default function PreceptorPage() {
       } else {
         setSelectedCalificadorStudent(null);
       }
-
-      const { data: asisData } = await supabase
-        .from("asistencias")
-        .select("*")
-        .eq("curso_id", cursoId)
-        .eq("fecha", dateStr);
 
       const map = {};
       if (asisData) {
@@ -220,38 +221,45 @@ export default function PreceptorPage() {
     if (!cursoId) return;
     setLoadingPlanilla(true);
     try {
-      let estList = [];
-      const { data: acData } = await supabase
-        .from("alumnos_cursos")
-        .select("estudiante_id, estudiantes(*)")
-        .eq("curso_id", cursoId);
-
-      if (acData && acData.length > 0) {
-        estList = acData.map((item) => item.estudiantes).filter(Boolean);
-      } else {
-        const { data: estDirect } = await supabase
+      const [{ data: acData }, { data: estDirect }, { data: matList }] = await Promise.all([
+        supabase
+          .from("alumnos_cursos")
+          .select("estudiante_id, estudiantes(*)")
+          .eq("curso_id", cursoId),
+        supabase
           .from("estudiantes")
           .select("*")
           .eq("curso_id", cursoId)
-          .order("apellido");
+          .order("apellido"),
+        supabase
+          .from("materias")
+          .select("*")
+          .eq("curso_id", cursoId)
+          .order("nombre")
+      ]);
 
+      let estList = [];
+      if (acData && acData.length > 0) {
+        estList = acData.map((item) => item.estudiantes).filter(Boolean);
+      } else {
         estList = estDirect || [];
       }
       setEstudiantes(estList);
-
-      const { data: matList } = await supabase
-        .from("materias")
-        .select("*")
-        .eq("curso_id", cursoId)
-        .order("nombre");
       setPlanillaMaterias(matList || []);
 
       if (matList && matList.length > 0) {
         const matIds = matList.map((m) => m.id);
-        const { data: dmData } = await supabase
-          .from("docente_materia")
-          .select("materia_id, cargo, docentes(nombre, apellido)")
-          .in("materia_id", matIds);
+        const [{ data: dmData }, { data: calData }] = await Promise.all([
+          supabase
+            .from("docente_materia")
+            .select("materia_id, cargo, docentes(nombre, apellido)")
+            .in("materia_id", matIds),
+          supabase
+            .from("calificaciones")
+            .select("*")
+            .in("materia_id", matIds)
+        ]);
+
         const docMap = {};
         if (dmData) {
           dmData.forEach((item) => {
@@ -270,11 +278,6 @@ export default function PreceptorPage() {
           });
         }
         setPlanillaDocentesMap(docMap);
-
-        const { data: calData } = await supabase
-          .from("calificaciones")
-          .select("*")
-          .in("materia_id", matIds);
 
         const gradeMap = {};
         if (calData) {
@@ -307,53 +310,23 @@ export default function PreceptorPage() {
     if (!student) return;
     setLoadingBoletin(true);
     try {
-      let matList = [];
-      if (selectedCurso) {
-        const { data: mData } = await supabase.from("materias").select("*").eq("curso_id", selectedCurso.id);
-        matList = mData || [];
-      } else if (student.curso_id) {
-        const { data: mData } = await supabase.from("materias").select("*").eq("curso_id", student.curso_id);
-        matList = mData || [];
-      }
-
-      const { data: calData } = await supabase
-        .from("calificaciones")
-        .select("*, materias(nombre)")
-        .eq("estudiante_id", student.id);
-
-      const calMap = {};
-      if (calData) {
-        calData.forEach((c) => {
-          calMap[c.materia_id] = c;
-        });
-      }
-
-      let list = matList.map((m) => {
-        const entry = calMap[m.id] || {};
-        return {
-          id: m.id,
-          materia_nombre: m.nombre,
-          nota_q1: entry.nota_q1 !== undefined && entry.nota_q1 !== null ? entry.nota_q1 : null,
-          nota_q2: entry.nota_q2 !== undefined && entry.nota_q2 !== null ? entry.nota_q2 : null,
-          nota_final: entry.nota_final || entry.nota || entry.valoracion || null
-        };
-      });
-
-      if (list.length === 0) {
-        list = [
-          { id: "1", materia_nombre: "Lengua y Literatura", nota_q1: null, nota_q2: null, nota_final: null },
-          { id: "2", materia_nombre: "Matemática", nota_q1: null, nota_q2: null, nota_final: null },
-          { id: "3", materia_nombre: "Historia / Geografía", nota_q1: null, nota_q2: null, nota_final: null },
-          { id: "4", materia_nombre: "Física / Química", nota_q1: null, nota_q2: null, nota_final: null }
-        ];
-      }
-
+      const targetCursoId = selectedCurso?.id || student.curso_id;
+      const [matRes, { data: calData }, { data: asisData }] = await Promise.all([
+        targetCursoId
+          ? supabase.from("materias").select("*").eq("curso_id", targetCursoId)
+          : Promise.resolve({ data: [] }),
+        supabase
+          .from("calificaciones")
+          .select("*, materias(nombre)")
+          .eq("estudiante_id", student.id),
+        supabase
+          .from("asistencias")
+          .select("estado")
+          .eq("estudiante_id", student.id)
+      ]);
+      const matList = matRes.data || [];
+      const list = buildBoletinRows(matList, calData || []);
       setBoletinCalificaciones(list);
-
-      const { data: asisData } = await supabase
-        .from("asistencias")
-        .select("*")
-        .eq("estudiante_id", student.id);
 
       let pres = 0;
       let aus = 0;
@@ -377,17 +350,20 @@ export default function PreceptorPage() {
     setLoadingSabana(true);
     try {
       const cId = student.curso_id || selectedPlanillaCurso?.id || selectedCurso?.id;
-      let matList = [];
-      if (cId) {
-        const { data: mData } = await supabase
-          .from("materias")
-          .select("*")
-          .eq("curso_id", cId)
-          .order("nombre");
-        matList = mData || [];
-      } else if (planillaMaterias && planillaMaterias.length > 0) {
-        matList = planillaMaterias;
-      }
+      const [matRes, { data: calData }, { data: asisData }] = await Promise.all([
+        cId
+          ? supabase.from("materias").select("*").eq("curso_id", cId).order("nombre")
+          : Promise.resolve({ data: planillaMaterias || [] }),
+        supabase
+          .from("calificaciones")
+          .select("*, materias(nombre)")
+          .eq("estudiante_id", student.id),
+        supabase
+          .from("asistencias")
+          .select("estado")
+          .eq("estudiante_id", student.id)
+      ]);
+      const matList = matRes.data || [];
 
       const matIds = matList.map((m) => m.id);
       let docMap = {};
@@ -405,11 +381,6 @@ export default function PreceptorPage() {
           });
         }
       }
-
-      const { data: calData } = await supabase
-        .from("calificaciones")
-        .select("*, materias(nombre)")
-        .eq("estudiante_id", student.id);
 
       const calMap = {};
       if (calData) {
@@ -456,11 +427,6 @@ export default function PreceptorPage() {
       }
 
       setSabanaCalificaciones(list);
-
-      const { data: asisData } = await supabase
-        .from("asistencias")
-        .select("*")
-        .eq("estudiante_id", student.id);
 
       let pres = 0;
       let aus = 0;
@@ -774,8 +740,8 @@ export default function PreceptorPage() {
     if (m.cuatrimestre === "Q1" || m.cuatrimestre === 1 || m.cuatrimestre === "1") return "Q1";
     if (m.cuatrimestre === "Q2" || m.cuatrimestre === 2 || m.cuatrimestre === "2") return "Q2";
     const lower = (m.nombre || "").toLowerCase();
-    if (lower.includes("1° cuatr") || lower.includes("1er cuatr") || lower.includes("(1°") || lower.includes("q1")) return "Q1";
-    if (lower.includes("2° cuatr") || lower.includes("2do cuatr") || lower.includes("(2°") || lower.includes("q2")) return "Q2";
+    if (lower.includes("1° cuatr") || lower.includes("1º cuatr") || lower.includes("1er cuatr") || lower.includes("(1°") || lower.includes("(1º") || lower.includes("q1")) return "Q1";
+    if (lower.includes("2° cuatr") || lower.includes("2º cuatr") || lower.includes("2do cuatr") || lower.includes("(2°") || lower.includes("(2º") || lower.includes("q2")) return "Q2";
     return "MODULO";
   };
 
@@ -2516,36 +2482,81 @@ export default function PreceptorPage() {
                     <thead className="bg-gray-50 text-[#0D2A3E] font-bold border-b">
                       <tr>
                         <th className="py-3 px-4">Asignatura</th>
-                        <th className="py-3 px-4 text-center">1º Cuatrimestre</th>
-                        <th className="py-3 px-4 text-center">2º Cuatrimestre</th>
-                        <th className="py-3 px-4 text-center">Calificación Final</th>
+                        <th className="py-3 px-3 text-center">Tramo</th>
+                        <th className="py-3 px-3 text-center">Valoración</th>
+                        <th className="py-3 px-3 text-center">Cursada</th>
+                        <th className="py-3 px-3 text-center">Intensif. / RIE</th>
+                        <th className="py-3 px-3 text-center">Calificación Final</th>
                         <th className="py-3 px-4 text-center">Estado Cursada</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 bg-white">
                       {loadingBoletin ? (
                         <tr>
-                          <td colSpan="5" className="text-center py-6 text-gray-400 font-bold">
+                          <td colSpan="7" className="text-center py-6 text-gray-400 font-bold">
                             Cargando datos del boletín...
                           </td>
                         </tr>
+                      ) : boletinCalificaciones.length === 0 ? (
+                        <tr>
+                          <td colSpan="7" className="text-center py-8 text-gray-400 font-semibold">
+                            No se registran materias ni calificaciones cargadas para este estudiante.
+                          </td>
+                        </tr>
                       ) : boletinCalificaciones.map((c) => {
-                        const final = c.nota_final || (c.nota_q1 && c.nota_q2 ? Math.round((c.nota_q1 + c.nota_q2) / 2) : '-');
-                        const aprobado = typeof final === 'number' ? final >= 7 : false;
-
                         return (
                           <tr key={c.id} className="hover:bg-gray-50">
                             <td className="py-3.5 px-4 font-bold text-[#0D2A3E]">{c.materia_nombre}</td>
-                            <td className="py-3.5 px-4 text-center font-semibold">{c.nota_q1 !== null ? c.nota_q1 : '-'}</td>
-                            <td className="py-3.5 px-4 text-center font-semibold">{c.nota_q2 !== null ? c.nota_q2 : '-'}</td>
-                            <td className="py-3.5 px-4 text-center font-extrabold text-sm text-[#006384]">{final}</td>
+                            <td className="py-3.5 px-3 text-center">
+                              <span className={"inline-block px-2 py-0.5 rounded text-[10px] font-bold border whitespace-nowrap " + (
+                                c.cuatrimestre === "Q1"
+                                  ? "bg-blue-50 text-blue-800 border-blue-200"
+                                  : c.cuatrimestre === "Q2"
+                                    ? "bg-amber-50 text-amber-800 border-amber-200"
+                                    : "bg-purple-50 text-purple-800 border-purple-200"
+                              )}>
+                                {c.tramoLabel}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-3 text-center">
+                              {c.valoracion ? (
+                                <span className={"inline-block px-2 py-0.5 rounded font-bold text-[10px] " + (
+                                  c.valoracion === "TEA"
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : c.valoracion === "TEP"
+                                      ? "bg-amber-100 text-amber-800"
+                                      : "bg-red-100 text-red-800"
+                                )}>
+                                  {c.valoracion}
+                                </span>
+                              ) : (
+                                <span className="text-gray-300">-</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-3 text-center font-semibold text-gray-700">
+                              {c.nota !== null && c.nota !== undefined ? c.nota : "-"}
+                            </td>
+                            <td className="py-3.5 px-3 text-center font-semibold text-amber-700">
+                              {c.nota_rie !== null && c.nota_rie !== undefined ? c.nota_rie : "-"}
+                            </td>
+                            <td className="py-3.5 px-3 text-center font-extrabold text-sm">
+                              {c.nota_final !== null && c.nota_final !== undefined ? (
+                                <span className={"inline-block px-2 py-0.5 rounded-lg border " + (
+                                  c.nota_final >= 7
+                                    ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+                                    : "text-red-700 bg-red-50 border-red-200"
+                                )}>
+                                  {c.nota_final}
+                                </span>
+                              ) : (
+                                <span className="text-gray-300">-</span>
+                              )}
+                            </td>
                             <td className="py-3.5 px-4 text-center">
-                              {typeof final === 'number' ? (
-                                aprobado ? (
-                                  <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">Aprobada</span>
-                                ) : (
-                                  <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300">Intensificación</span>
-                                )
+                              {c.estado === "Aprobada" ? (
+                                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">Aprobada</span>
+                              ) : c.estado === "Intensificación" ? (
+                                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300">Intensificación</span>
                               ) : (
                                 <span className="text-gray-400 font-medium">En Cursada</span>
                               )}

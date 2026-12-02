@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/context/AuthContext';
+import { buildBoletinRows } from '@/lib/calificacionesHelper';
 import { BookOpen, User, Calendar, CheckCircle2, Clock, Award, AlertCircle, Filter, Globe, MapPin } from 'lucide-react';
 
 export default function StudentPortalPage() {
@@ -26,6 +27,7 @@ export default function StudentPortalPage() {
 
   const [estudianteInfo, setEstudianteInfo] = useState(null);
   const [calificaciones, setCalificaciones] = useState([]);
+  const [cuatrimestreFilter, setCuatrimestreFilter] = useState('ALL');
   const [asistenciaSummary, setAsistenciaSummary] = useState({ ausentes: 0, presentes: 0, total: 0 });
   const [loading, setLoading] = useState(true);
 
@@ -33,18 +35,19 @@ export default function StudentPortalPage() {
     if (authLoading || !user) return;
     if (isStaff) {
       loadCursosYEstudiantes();
-    } else if (user?.dni) {
-      loadStudentByDni(user.dni);
+    } else if (user?.id || user?.dni) {
+      loadStudentByUser(user);
     }
   }, [user, cicloLectivo, isStaff, authLoading]);
 
   async function loadCursosYEstudiantes() {
     setLoading(true);
     try {
-      const { data: cData } = await supabase.from('cursos').select('*').order('anio');
+      const [{ data: cData }, { data: eData }] = await Promise.all([
+        supabase.from('cursos').select('*').order('anio'),
+        supabase.from('estudiantes').select('*').order('apellido')
+      ]);
       setCursos(cData || []);
-
-      const { data: eData } = await supabase.from('estudiantes').select('*').order('apellido');
       setAllEstudiantes(eData || []);
       setFilteredEstudiantesSelect(eData || []);
 
@@ -89,23 +92,36 @@ export default function StudentPortalPage() {
     }
   };
 
-  async function loadStudentByDni(dni) {
+  async function loadStudentByUser(authUser) {
     setLoading(true);
     try {
-      const { data: estData } = await supabase
-        .from('estudiantes')
-        .select('*')
-        .eq('dni', dni)
-        .maybeSingle();
+      let estData = null;
+      if (authUser?.id) {
+        const { data } = await supabase
+          .from('estudiantes')
+          .select('*')
+          .eq('id', authUser.id)
+          .maybeSingle();
+        estData = data;
+      }
+      if (!estData && authUser?.dni) {
+        const { data } = await supabase
+          .from('estudiantes')
+          .select('*')
+          .eq('dni', authUser.dni)
+          .maybeSingle();
+        estData = data;
+      }
 
       const currentEst = estData || {
-        id: user.id,
-        dni: user.dni,
-        nombre: user.nombre?.split(', ')[1] || user.nombre || 'Estudiante',
-        apellido: user.nombre?.split(', ')[0] || '',
-        email: user.email || '',
-        nacionalidad: user.nacionalidad || 'Argentina',
-        lugar_nacimiento: user.lugar_nacimiento || user.ciudad_nacimiento || null,
+        id: authUser.id,
+        dni: authUser.dni,
+        curso_id: authUser.curso_id || null,
+        nombre: authUser.nombre?.split(', ')[1] || authUser.nombre || 'Estudiante',
+        apellido: authUser.nombre?.split(', ')[0] || '',
+        email: authUser.email || '',
+        nacionalidad: authUser.nacionalidad || 'Argentina',
+        lugar_nacimiento: authUser.lugar_nacimiento || authUser.ciudad_nacimiento || null,
       };
 
       await loadStudentDetails(currentEst);
@@ -120,57 +136,38 @@ export default function StudentPortalPage() {
     try {
       setEstudianteInfo(studentObj);
 
-      // 1. Calificaciones reales desde Supabase
-      const { data: calData } = await supabase
-        .from('calificaciones')
-        .select('*, materias(nombre)')
-        .eq('estudiante_id', studentObj.id);
-
-      if (calData && calData.length > 0) {
-        setCalificaciones(calData);
-      } else {
-        // Intentar obtener materias asignadas al curso si no hay notas guardadas aún
-        let cursoId = studentObj.curso_id;
-        if (!cursoId) {
-          const { data: acData } = await supabase
-            .from('alumnos_cursos')
-            .select('curso_id')
-            .eq('estudiante_id', studentObj.id)
-            .maybeSingle();
-          if (acData) cursoId = acData.curso_id;
-        }
-
-        if (cursoId) {
-          const { data: matData } = await supabase
-            .from('materias')
-            .select('*')
-            .eq('curso_id', cursoId);
-
-          if (matData && matData.length > 0) {
-            setCalificaciones(
-              matData.map((m) => ({
-                id: m.id,
-                materias: { nombre: m.nombre },
-                nota_q1: null,
-                nota_q2: null,
-                nota_final: null,
-                valoracion: null
-              }))
-            );
-          } else {
-            setCalificaciones([]);
-          }
-        } else {
-          setCalificaciones([]);
-        }
+      let cursoId = studentObj.curso_id || null;
+      if (!cursoId && studentObj.id) {
+        const { data: acData } = await supabase
+          .from('alumnos_cursos')
+          .select('curso_id')
+          .eq('estudiante_id', studentObj.id)
+          .maybeSingle();
+        if (acData?.curso_id) cursoId = acData.curso_id;
       }
 
-      // 2. Asistencia real desde Supabase
-      const { data: asisData } = await supabase
-        .from('asistencias')
-        .select('*')
-        .eq('estudiante_id', studentObj.id);
+      // 1. Materias del curso, Calificaciones y Asistencias reales desde Supabase en paralelo
+      const [matRes, { data: calData }, { data: asisData }] = await Promise.all([
+        cursoId
+          ? supabase
+              .from('materias')
+              .select('id, nombre, curso_id')
+              .eq('curso_id', cursoId)
+          : Promise.resolve({ data: [] }),
+        supabase
+          .from('calificaciones')
+          .select('*, materias(nombre)')
+          .eq('estudiante_id', studentObj.id),
+        supabase
+          .from('asistencias')
+          .select('estado')
+          .eq('estudiante_id', studentObj.id)
+      ]);
 
+      const rows = buildBoletinRows(matRes?.data || [], calData || []);
+      setCalificaciones(rows);
+
+      // 2. Resumen de Asistencia
       if (asisData && asisData.length > 0) {
         let pres = 0;
         let aus = 0;
@@ -218,7 +215,7 @@ export default function StudentPortalPage() {
               <option value="todos">-- Todos los Cursos --</option>
               {cursos.map((c) => (
                 <option key={c.id} value={c.id}>
-                  {c.anio}? "{c.division}" - {c.orientacion} ({c.turno})
+                  {c.anio}° "{c.division}" - {c.orientacion} ({c.turno})
                 </option>
               ))}
             </select>
@@ -310,82 +307,245 @@ export default function StudentPortalPage() {
       </div>
 
       {/* Boletín de Calificaciones */}
-      <div className="card overflow-hidden bg-white shadow-xs rounded-2xl border border-gray-200">
-        <div className="card-header p-4 px-6 bg-[#0D2A3E] text-white flex items-center justify-between">
-          <span className="font-heading text-xs font-bold tracking-wide flex items-center gap-2">
-            <Award className="w-5 h-5 text-[#F5C442]" />
-            Boletín Digital de Calificaciones
-          </span>
-          <span className="text-[11px] font-bold bg-blue-900/60 text-blue-200 px-3 py-1 rounded-full border border-blue-700">
-            Ciclo Lectivo {cicloLectivo}
-          </span>
-        </div>
+      {(() => {
+        const q1Count = calificaciones.filter((c) => c.cuatrimestre === 'Q1').length;
+        const q2Count = calificaciones.filter((c) => c.cuatrimestre === 'Q2').length;
+        const filteredCalificaciones = calificaciones.filter((c) => {
+          if (cuatrimestreFilter === 'Q1') return c.cuatrimestre === 'Q1';
+          if (cuatrimestreFilter === 'Q2') return c.cuatrimestre === 'Q2';
+          return true;
+        });
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead className="bg-[#EEF5FA] text-[#0D2A3E] font-bold border-b border-gray-200">
-              <tr>
-                <th className="py-3.5 px-4">Asignatura</th>
-                <th className="py-3.5 px-4 text-center">1? Cuatrimestre</th>
-                <th className="py-3.5 px-4 text-center">2? Cuatrimestre</th>
-                <th className="py-3.5 px-4 text-center">Calificación Final</th>
-                <th className="py-3.5 px-4 text-center">Estado Cursada</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100 bg-white">
-              {loading ? (
-                <tr>
-                  <td colSpan="5" className="text-center py-8 text-gray-500 font-semibold">
-                    Cargando boletín del estudiante...
-                  </td>
-                </tr>
-              ) : calificaciones.length === 0 ? (
-                <tr>
-                  <td colSpan="5" className="text-center py-10 text-gray-400 font-bold space-y-2">
-                    <AlertCircle className="w-8 h-8 text-amber-500 mx-auto mb-1" />
-                    <p>No se registran calificaciones cargadas para este ciclo lectivo.</p>
-                    <p className="text-[11px] text-gray-400 font-normal">A medida que los profesores carguen las notas en el sistema, aparecerán en este reporte.</p>
-                  </td>
-                </tr>
-              ) : (
-                calificaciones.map((c) => {
-                  const final = c.nota_final || (c.nota_q1 && c.nota_q2 ? Math.round((c.nota_q1 + c.nota_q2) / 2) : (c.nota || c.valoracion || '-'));
-                  const numFinal = typeof final === 'number' ? final : parseFloat(final);
-                  const aprobado = !isNaN(numFinal) ? numFinal >= 7 : (final === 'TEA');
+        const renderValoracionBadge = (val) => {
+          if (!val) return <span className="text-gray-300 font-mono">-</span>;
+          const style =
+            val === 'TEA'
+              ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+              : val === 'TEP'
+                ? 'bg-amber-100 text-amber-800 border-amber-200'
+                : 'bg-red-100 text-red-800 border-red-200';
+          return (
+            <span className={`inline-block px-2 py-0.5 rounded-md font-bold text-[11px] border ${style}`}>
+              {val}
+            </span>
+          );
+        };
 
-                  return (
-                    <tr key={c.id} className="hover:bg-[#F4FAFF] transition-colors">
-                      <td className="py-3.5 px-4 font-bold text-[#0D2A3E]">
-                        {c.materias?.nombre || c.materia_nombre || 'Materia'}
-                      </td>
-                      <td className="py-3.5 px-4 text-center font-semibold">
-                        {c.nota_q1 !== null && c.nota_q1 !== undefined ? c.nota_q1 : (c.valoracion || '-')}
-                      </td>
-                      <td className="py-3.5 px-4 text-center font-semibold">
-                        {c.nota_q2 !== null && c.nota_q2 !== undefined ? c.nota_q2 : '-'}
-                      </td>
-                      <td className="py-3.5 px-4 text-center font-extrabold text-sm text-[#006384]">
-                        {final}
-                      </td>
-                      <td className="py-3.5 px-4 text-center">
-                        {final !== '-' ? (
-                          aprobado ? (
-                            <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">Aprobada</span>
-                          ) : (
-                            <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300">Intensificación</span>
-                          )
-                        ) : (
-                          <span className="text-gray-400 font-medium">En Cursada</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+        const renderEstadoBadge = (estado) => {
+          if (estado === 'Aprobada') {
+            return (
+              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                Aprobada
+              </span>
+            );
+          }
+          if (estado === 'Intensificación') {
+            return (
+              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                Intensificación
+              </span>
+            );
+          }
+          return (
+            <span className="px-2.5 py-1 rounded-full text-[10px] font-medium bg-gray-100 text-gray-500 border border-gray-200">
+              En Cursada
+            </span>
+          );
+        };
+
+        const renderTramoBadge = (c) => {
+          const style =
+            c.cuatrimestre === 'Q1'
+              ? 'bg-blue-50 text-blue-800 border-blue-200'
+              : c.cuatrimestre === 'Q2'
+                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                : 'bg-purple-50 text-purple-800 border-purple-200';
+          return (
+            <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold border whitespace-nowrap ${style}`}>
+              {c.tramoLabel}
+            </span>
+          );
+        };
+
+        const renderNotaFinal = (notaFinal) => {
+          if (notaFinal === null || notaFinal === undefined) {
+            return <span className="text-gray-300 font-semibold">-</span>;
+          }
+          const style =
+            notaFinal >= 7
+              ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+              : 'text-red-700 bg-red-50 border-red-200';
+          return (
+            <span className={`inline-block px-2.5 py-0.5 rounded-lg font-extrabold text-sm border ${style}`}>
+              {notaFinal}
+            </span>
+          );
+        };
+
+        return (
+          <div className="card overflow-hidden bg-white shadow-xs rounded-2xl border border-gray-200">
+            <div className="card-header p-4 px-5 sm:px-6 bg-[#0D2A3E] text-white flex flex-wrap items-center justify-between gap-2">
+              <span className="font-heading text-xs font-bold tracking-wide flex items-center gap-2">
+                <Award className="w-5 h-5 text-[#F5C442]" />
+                Boletín Digital de Calificaciones
+              </span>
+              <span className="text-[11px] font-bold bg-blue-900/60 text-blue-200 px-3 py-1 rounded-full border border-blue-700">
+                Ciclo Lectivo {cicloLectivo}
+              </span>
+            </div>
+
+            {!loading && calificaciones.length > 0 && (q1Count > 0 || q2Count > 0) && (
+              <div className="px-4 sm:px-6 py-3 bg-[#F8FAFC] border-b border-gray-200 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCuatrimestreFilter('ALL')}
+                  className={`px-3 py-1 rounded-full text-[11px] font-bold border transition-colors ${
+                    cuatrimestreFilter === 'ALL'
+                      ? 'bg-[#006384] text-white border-[#006384]'
+                      : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
+                  }`}
+                >
+                  Todas ({calificaciones.length})
+                </button>
+                {q1Count > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setCuatrimestreFilter('Q1')}
+                    className={`px-3 py-1 rounded-full text-[11px] font-bold border transition-colors ${
+                      cuatrimestreFilter === 'Q1'
+                        ? 'bg-[#006384] text-white border-[#006384]'
+                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    1° Cuatrimestre ({q1Count})
+                  </button>
+                )}
+                {q2Count > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setCuatrimestreFilter('Q2')}
+                    className={`px-3 py-1 rounded-full text-[11px] font-bold border transition-colors ${
+                      cuatrimestreFilter === 'Q2'
+                        ? 'bg-[#006384] text-white border-[#006384]'
+                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    2° Cuatrimestre ({q2Count})
+                  </button>
+                )}
+              </div>
+            )}
+
+            {loading ? (
+              <div className="text-center py-10 text-xs text-gray-500 font-semibold">
+                Cargando boletín del estudiante...
+              </div>
+            ) : filteredCalificaciones.length === 0 ? (
+              <div className="text-center py-10 px-4 text-gray-400 font-bold space-y-2">
+                <AlertCircle className="w-8 h-8 text-amber-500 mx-auto mb-1" />
+                <p className="text-xs">No se registran calificaciones cargadas para este ciclo lectivo.</p>
+                <p className="text-[11px] text-gray-400 font-normal">
+                  A medida que los profesores carguen las notas en el sistema, aparecerán en este reporte.
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* Vista Móvil (sin scroll horizontal) */}
+                <div className="sm:hidden divide-y divide-gray-100 bg-white">
+                  {filteredCalificaciones.map((c) => (
+                    <div key={c.id} className="p-4 space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <h4 className="text-xs font-bold text-[#0D2A3E] leading-snug">
+                            {c.materia_nombre}
+                          </h4>
+                          {renderTramoBadge(c)}
+                        </div>
+                        <div className="shrink-0">{renderEstadoBadge(c.estado)}</div>
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-2 bg-[#F8FAFC] rounded-xl p-2.5 border border-gray-100 text-center">
+                        <div>
+                          <span className="block text-[9px] font-bold uppercase text-gray-400 mb-1">
+                            Valoración
+                          </span>
+                          {renderValoracionBadge(c.valoracion)}
+                        </div>
+                        <div>
+                          <span className="block text-[9px] font-bold uppercase text-gray-400 mb-1">
+                            Cursada
+                          </span>
+                          <span className="text-xs font-bold text-gray-800">
+                            {c.nota !== null ? c.nota : '-'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[9px] font-bold uppercase text-gray-400 mb-1">
+                            Intensif.
+                          </span>
+                          <span className="text-xs font-bold text-amber-700">
+                            {c.nota_rie !== null ? c.nota_rie : '-'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[9px] font-bold uppercase text-gray-400 mb-1">
+                            Final
+                          </span>
+                          {renderNotaFinal(c.nota_final)}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Vista Escritorio */}
+                <div className="hidden sm:block overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-[#EEF5FA] text-[#0D2A3E] font-bold border-b border-gray-200">
+                      <tr>
+                        <th className="py-3.5 px-4">Asignatura</th>
+                        <th className="py-3.5 px-3 text-center">Tramo</th>
+                        <th className="py-3.5 px-3 text-center">Valoración</th>
+                        <th className="py-3.5 px-3 text-center">Cursada</th>
+                        <th className="py-3.5 px-3 text-center">Intensificación</th>
+                        <th className="py-3.5 px-3 text-center">Calificación Final</th>
+                        <th className="py-3.5 px-4 text-center">Estado Cursada</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100 bg-white">
+                      {filteredCalificaciones.map((c) => (
+                        <tr key={c.id} className="hover:bg-[#F4FAFF] transition-colors">
+                          <td className="py-3.5 px-4 font-bold text-[#0D2A3E]">
+                            {c.materia_nombre}
+                          </td>
+                          <td className="py-3.5 px-3 text-center">
+                            {renderTramoBadge(c)}
+                          </td>
+                          <td className="py-3.5 px-3 text-center">
+                            {renderValoracionBadge(c.valoracion)}
+                          </td>
+                          <td className="py-3.5 px-3 text-center font-bold text-gray-700">
+                            {c.nota !== null ? c.nota : '-'}
+                          </td>
+                          <td className="py-3.5 px-3 text-center font-bold text-amber-700">
+                            {c.nota_rie !== null ? c.nota_rie : '-'}
+                          </td>
+                          <td className="py-3.5 px-3 text-center">
+                            {renderNotaFinal(c.nota_final)}
+                          </td>
+                          <td className="py-3.5 px-4 text-center">
+                            {renderEstadoBadge(c.estado)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }

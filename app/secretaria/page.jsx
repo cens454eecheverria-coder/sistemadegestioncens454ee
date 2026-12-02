@@ -6,6 +6,7 @@ import { useAuth } from "@/context/AuthContext";
 import Swal from "sweetalert2";
 import { generateAnexo4SalidaDocx, generateAnexo5SalidaDocx } from '@/lib/generateSalidasDocx';
 import { PAISES_NACIONALIDAD } from '@/lib/nacionalidades';
+import { getMateriaCuatrimestre, getTramoLabel, normalizeCalificacion } from '@/lib/calificacionesHelper';
 import { Users, UserPlus, FileText, Search, Award, Compass, History, UserX, Briefcase, CheckCircle2, AlertTriangle, Plus, Clock, BookOpen, ShieldAlert, RefreshCw, Trash2, ArrowRightLeft, AlertCircle, Printer, Check, GraduationCap, Calendar, Filter, User, Pencil } from "lucide-react";
 
 export default function SecretariaPanelPage() {
@@ -138,28 +139,41 @@ export default function SecretariaPanelPage() {
   async function loadData() {
     setLoading(true);
     try {
-      const { data: estData } = await supabase.from("estudiantes").select("*").order("apellido");
-      setEstudiantes(estData || []);
-      const { data: docData } = await supabase.from("docentes").select("*").order("apellido");
-      setDocentes(docData || []);
-      const { data: curData } = await supabase.from("cursos").select("*").order("anio");
-      setCursos(curData || []);
-      const { data: matData } = await supabase.from("materias").select("*");
-      setMaterias(matData || []);
-      const { data: bpData } = await supabase.from("bajas_pases").select("*, estudiantes(nombre, apellido, dni)").order("created_at", { ascending: false });
-      setBajasPases(bpData || []);
-      const { data: ddjjData } = await supabase.from("ddjj_docentes").select("*, docentes(nombre, apellido, dni, cuil)").order("created_at", { ascending: false });
-      setDdjjDocentes(ddjjData || []);
-      let inasistData = [];
-      try {
-        const { data: iData } = await supabase
+      const [
+        { data: estData },
+        { data: docData },
+        { data: curData },
+        { data: matData },
+        { data: bpData },
+        { data: ddjjData },
+        inasistRes,
+        { data: dmData }
+      ] = await Promise.all([
+        supabase.from("estudiantes").select("*").order("apellido"),
+        supabase.from("docentes").select("*").order("apellido"),
+        supabase.from("cursos").select("*").order("anio"),
+        supabase.from("materias").select("*"),
+        supabase.from("bajas_pases").select("*, estudiantes(nombre, apellido, dni)").order("created_at", { ascending: false }),
+        supabase.from("ddjj_docentes").select("*, docentes(nombre, apellido, dni, cuil)").order("created_at", { ascending: false }),
+        supabase
           .from("inasistencias_docentes")
           .select("*, docentes(id, nombre, apellido, dni, cuil, email, telefono)")
-          .order("created_at", { ascending: false });
-        if (iData) inasistData = iData;
-      } catch (err) { console.warn("inasistencias_docentes query error:", err); }
-      setInasistenciasSecretaria(inasistData);
-      const { data: dmData } = await supabase.from("docente_materia").select("*, docentes(nombre, apellido, dni), materias(nombre, curso_id)");
+          .order("created_at", { ascending: false })
+          .then((res) => res)
+          .catch((err) => {
+            console.warn("inasistencias_docentes query error:", err);
+            return { data: [], error: err };
+          }),
+        supabase.from("docente_materia").select("*, docentes(nombre, apellido, dni), materias(nombre, curso_id)")
+      ]);
+
+      setEstudiantes(estData || []);
+      setDocentes(docData || []);
+      setCursos(curData || []);
+      setMaterias(matData || []);
+      setBajasPases(bpData || []);
+      setDdjjDocentes(ddjjData || []);
+      setInasistenciasSecretaria(inasistRes?.data || []);
       setDocenteMateriaList(dmData || []);
     } catch (e) { console.error(e); } finally { setLoading(false); }
   }
@@ -428,7 +442,7 @@ export default function SecretariaPanelPage() {
     }
   };
 
-    const handleHistoricaCursoSelect = async (cId) => {
+  const handleHistoricaCursoSelect = async (cId) => {
     setHistoricaCursoId(cId);
     if (!cId) {
       setHistoricaMaterias([]);
@@ -439,20 +453,62 @@ export default function SecretariaPanelPage() {
       .from("materias")
       .select("*")
       .eq("curso_id", cId);
-    const mats = matData || [];
+    const orderRank = { Q1: 0, Q2: 1, ANUAL: 2 };
+    const mats = [...(matData || [])].sort((a, b) => {
+      const rankDiff = (orderRank[getMateriaCuatrimestre(a)] ?? 2) - (orderRank[getMateriaCuatrimestre(b)] ?? 2);
+      if (rankDiff !== 0) return rankDiff;
+      return (a.nombre || "").localeCompare(b.nombre || "", "es", { sensitivity: "base" });
+    });
     setHistoricaMaterias(mats);
 
     const initialNotas = {};
     mats.forEach(m => {
-      initialNotas[m.id] = { valoracion: "TEA", nota: "", intensificacion: "", nota_final: "" };
+      initialNotas[m.id] = { valoracion: "", nota: "", intensificacion: "", nota_final: "" };
     });
     setHistoricaNotas(initialNotas);
   };
 
+  const handleGoToHistoricaStep3 = async () => {
+    const baseNotas = {};
+    historicaMaterias.forEach(m => {
+      baseNotas[m.id] = { valoracion: "", nota: "", intensificacion: "", nota_final: "" };
+    });
+
+    if (historicaTipoEstudiante === "existente" && historicaSelectedEstId && historicaMaterias.length > 0) {
+      try {
+        const matIds = historicaMaterias.map(m => m.id);
+        const { data: existingCals } = await supabase
+          .from("calificaciones")
+          .select("*")
+          .eq("estudiante_id", historicaSelectedEstId)
+          .in("materia_id", matIds);
+
+        (existingCals || []).forEach(c => {
+          const norm = normalizeCalificacion(c);
+          baseNotas[c.materia_id] = {
+            valoracion: norm.valoracion || "",
+            nota: norm.nota !== null ? String(norm.nota) : "",
+            intensificacion: norm.nota_rie !== null ? String(norm.nota_rie) : "",
+            nota_final: norm.nota_final !== null ? String(norm.nota_final) : ""
+          };
+        });
+      } catch (e) {
+        console.error("Error precargando calificaciones existentes:", e);
+      }
+    }
+
+    setHistoricaNotas(baseNotas);
+    setHistoricaStep(3);
+  };
+
   const handleHistoricaNotaChange = (materiaId, field, val) => {
     setHistoricaNotas(prev => {
-      const current = prev[materiaId] || { valoracion: "TEA", nota: "", intensificacion: "", nota_final: "" };
-      return { ...prev, [materiaId]: { ...current, [field]: val } };
+      const current = prev[materiaId] || { valoracion: "", nota: "", intensificacion: "", nota_final: "" };
+      const updated = { ...current, [field]: val };
+      if (field === "nota" && (!current.nota_final || current.nota_final === current.nota)) {
+        updated.nota_final = val;
+      }
+      return { ...prev, [materiaId]: updated };
     });
   };
 
@@ -493,25 +549,50 @@ export default function SecretariaPanelPage() {
         return;
       }
 
-      const records = historicaMaterias.map(m => {
-        const n = historicaNotas[m.id] || {};
-        return {
-          estudiante_id: targetEstId,
-          materia_id: m.id,
-          ciclo_lectivo: historicaAnio,
-          valoracion: n.valoracion || "TEA",
-          nota: n.nota || null,
-          intensificacion: n.intensificacion || null,
-          nota_final: n.nota_final || null
-        };
-      });
+      const parseNum = (val) => {
+        if (val === "" || val === null || val === undefined) return null;
+        const num = Number(val);
+        return Number.isNaN(num) ? null : num;
+      };
 
-      if (records.length > 0) {
-        const { error: calErr } = await supabase.from("calificaciones").upsert(records, {
-          onConflict: "estudiante_id,materia_id"
-        });
-        if (calErr) throw calErr;
+      const records = historicaMaterias
+        .map(m => {
+          const n = historicaNotas[m.id] || {};
+          const notaNum = parseNum(n.nota);
+          const rieNum = parseNum(n.intensificacion);
+          const finalNum = parseNum(n.nota_final) ?? notaNum;
+          const valClean = (n.valoracion || "").trim().toUpperCase();
+          if (!valClean && notaNum === null && rieNum === null && finalNum === null) {
+            return null;
+          }
+          const evalNombre = valClean || (finalNum !== null ? (finalNum >= 7 ? "TEA" : "TEP") : "TEA");
+          return {
+            estudiante_id: targetEstId,
+            materia_id: m.id,
+            evaluacion_nombre: evalNombre,
+            nota: notaNum,
+            nota_rie: rieNum,
+            nota_final: finalNum
+          };
+        })
+        .filter(Boolean);
+
+      if (records.length === 0) {
+        Swal.fire("Atención", "Ingresá al menos una valoración o calificación antes de guardar.", "warning");
+        setHistoricaSaving(false);
+        return;
       }
+
+      const matIds = records.map(r => r.materia_id);
+      const { error: delErr } = await supabase
+        .from("calificaciones")
+        .delete()
+        .eq("estudiante_id", targetEstId)
+        .in("materia_id", matIds);
+      if (delErr) throw delErr;
+
+      const { error: calErr } = await supabase.from("calificaciones").insert(records);
+      if (calErr) throw calErr;
 
       Swal.fire({
         icon: "success",
@@ -521,7 +602,7 @@ export default function SecretariaPanelPage() {
         showConfirmButton: false
       });
 
-      await loadData();
+      await Promise.all([loadData(), loadRegistrosHistoricosList()]);
       setHistoricaStep(1);
       setHistoricaCursoId("");
       setHistoricaMaterias([]);
@@ -539,11 +620,22 @@ export default function SecretariaPanelPage() {
 
   const loadRegistrosHistoricosList = async () => {
     try {
-      const { data } = await supabase
-        .from("calificaciones")
-        .select("*, estudiantes(nombre, apellido, dni), materias(nombre)")
-        .order("created_at", { ascending: false });
-      setRegistrosHistoricosList(data || []);
+      let allRows = [];
+      let from = 0;
+      const pageSize = 1000;
+      while (from < 5000) {
+        const { data, error } = await supabase
+          .from("calificaciones")
+          .select("*, estudiantes(nombre, apellido, dni), materias(nombre)")
+          .order("created_at", { ascending: false })
+          .range(from, from + pageSize - 1);
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+        allRows = allRows.concat(data);
+        if (data.length < pageSize) break;
+        from += pageSize;
+      }
+      setRegistrosHistoricosList(allRows);
     } catch (e) {
       console.error(e);
     }
@@ -617,10 +709,12 @@ export default function SecretariaPanelPage() {
 
       if (confirm.isConfirmed) {
         if (!nuevoActivoBool) {
-          // Si pasa a INACTIVO / BAJA: Desvincular de todas las materias y horarios
+          // Si pasa a INACTIVO / BAJA: Desvincular de todas las materias y horarios en paralelo
           try {
-            await supabase.from("docente_materia").delete().eq("docente_id", docente.id);
-            await supabase.from("horarios").update({ docente_id: null }).eq("docente_id", docente.id);
+            await Promise.all([
+              supabase.from("docente_materia").delete().eq("docente_id", docente.id),
+              supabase.from("horarios").update({ docente_id: null }).eq("docente_id", docente.id)
+            ]);
           } catch (unlinkErr) {
             console.warn("Aviso al desvincular materias del docente inactivo:", unlinkErr);
           }
@@ -663,14 +757,16 @@ export default function SecretariaPanelPage() {
       });
 
       if (confirm.isConfirmed) {
-        // Limpieza defensiva de relaciones vinculadas para garantizar la eliminación sin bloqueos de integridad referencial
+        // Limpieza defensiva de relaciones vinculadas en paralelo para garantizar la eliminación rápida sin bloqueos
         try {
-          await supabase.from("docente_materia").delete().eq("docente_id", docente.id);
-          await supabase.from("ddjj_docentes").delete().eq("docente_id", docente.id);
-          await supabase.from("horas_n_frente").delete().eq("docente_id", docente.id);
-          await supabase.from("inasistencias_docentes").delete().eq("docente_id", docente.id);
-          await supabase.from("horarios").update({ docente_id: null }).eq("docente_id", docente.id);
-          await supabase.from("salidas_educativas").update({ docente_titular_id: null }).eq("docente_titular_id", docente.id);
+          await Promise.all([
+            supabase.from("docente_materia").delete().eq("docente_id", docente.id),
+            supabase.from("ddjj_docentes").delete().eq("docente_id", docente.id),
+            supabase.from("horas_n_frente").delete().eq("docente_id", docente.id),
+            supabase.from("inasistencias_docentes").delete().eq("docente_id", docente.id),
+            supabase.from("horarios").update({ docente_id: null }).eq("docente_id", docente.id),
+            supabase.from("salidas_educativas").update({ docente_titular_id: null }).eq("docente_titular_id", docente.id)
+          ]);
         } catch (cleanErr) {
           console.warn("Aviso al desvincular relaciones del docente:", cleanErr);
         }
@@ -1500,12 +1596,12 @@ export default function SecretariaPanelPage() {
                         <option value="">Seleccionar curso base...</option>
                         {cursos.map((c) => (
                           <option key={c.id} value={c.id}>
-                            {c.anio}? "{c.division}" - {c.orientacion} ({c.turno})
+                            {c.anio}° "{c.division}" - {c.orientacion} ({c.turno})
                           </option>
                         ))}
                       </select>
                       <p className="text-[11px] text-gray-400 italic leading-relaxed">
-                        Se usar? como plantilla de materias. El alumno quedar? registrado en un curso del ciclo seleccionado.
+                        Se usará como plantilla de materias. El alumno quedará registrado en un curso del ciclo seleccionado.
                       </p>
                     </div>
                   </div>
@@ -1517,7 +1613,7 @@ export default function SecretariaPanelPage() {
                       onClick={() => setHistoricaStep(2)}
                       className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs py-3 px-8 rounded-xl shadow-md disabled:opacity-50 flex items-center gap-2"
                     >
-                      Siguiente: Seleccionar Estudiante ?
+                      Siguiente: Seleccionar Estudiante →
                     </button>
                   </div>
                 </div>
@@ -1642,15 +1738,15 @@ export default function SecretariaPanelPage() {
                       onClick={() => setHistoricaStep(1)}
                       className="btn-secondary text-xs py-2.5 px-6"
                     >
-                      ? Volver
+                      ← Volver
                     </button>
                     <button
                       type="button"
                       disabled={historicaTipoEstudiante === "existente" ? !historicaSelectedEstId : (!historicaNuevoApellido || !historicaNuevoNombre || !historicaNuevoDni)}
-                      onClick={() => setHistoricaStep(3)}
+                      onClick={handleGoToHistoricaStep3}
                       className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs py-3 px-8 rounded-xl shadow-md disabled:opacity-50 flex items-center gap-2"
                     >
-                      Siguiente: Cargar Calificaciones ?
+                      Siguiente: Cargar Calificaciones →
                     </button>
                   </div>
                 </div>
@@ -1687,7 +1783,7 @@ export default function SecretariaPanelPage() {
                         </thead>
                         <tbody className="divide-y divide-gray-100 bg-white">
                           {historicaMaterias.map((m) => {
-                            const n = historicaNotas[m.id] || { valoracion: "TEA", nota: "", intensificacion: "", nota_final: "" };
+                            const n = historicaNotas[m.id] || { valoracion: "", nota: "", intensificacion: "", nota_final: "" };
                             return (
                               <tr key={m.id} className="hover:bg-gray-50">
                                 <td className="py-3.5 px-4 font-bold text-[#0D2A3E]">{m.nombre}</td>
@@ -1697,6 +1793,7 @@ export default function SecretariaPanelPage() {
                                     onChange={(e) => handleHistoricaNotaChange(m.id, "valoracion", e.target.value)}
                                     className="field-soft text-xs py-1 px-2 text-center font-bold"
                                   >
+                                    <option value="">--</option>
                                     <option value="TEA">TEA</option>
                                     <option value="TEP">TEP</option>
                                     <option value="TED">TED</option>
@@ -1705,6 +1802,7 @@ export default function SecretariaPanelPage() {
                                 <td className="py-3.5 px-4 text-center">
                                   <input
                                     type="text"
+                                    inputMode="decimal"
                                     value={n.nota}
                                     onChange={(e) => handleHistoricaNotaChange(m.id, "nota", e.target.value)}
                                     placeholder="-"
@@ -1714,15 +1812,17 @@ export default function SecretariaPanelPage() {
                                 <td className="py-3.5 px-4 text-center">
                                   <input
                                     type="text"
+                                    inputMode="decimal"
                                     value={n.intensificacion}
                                     onChange={(e) => handleHistoricaNotaChange(m.id, "intensificacion", e.target.value)}
-                                    placeholder="Dic / Feb"
+                                    placeholder="-"
                                     className="field-soft text-xs py-1 px-2 text-center"
                                   />
                                 </td>
                                 <td className="py-3.5 px-4 text-center">
                                   <input
                                     type="text"
+                                    inputMode="decimal"
                                     value={n.nota_final}
                                     onChange={(e) => handleHistoricaNotaChange(m.id, "nota_final", e.target.value)}
                                     placeholder="Final"
@@ -1743,15 +1843,15 @@ export default function SecretariaPanelPage() {
                       onClick={() => setHistoricaStep(2)}
                       className="btn-secondary text-xs py-2.5 px-6"
                     >
-                      ? Volver
+                      ← Volver
                     </button>
                     <button
                       type="button"
                       disabled={historicaSaving}
                       onClick={handleGuardarCargaHistorica}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs py-3 px-8 rounded-xl shadow-md flex items-center gap-2"
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs py-3 px-8 rounded-xl shadow-md flex items-center gap-2 disabled:opacity-50"
                     >
-                      ?? Guardar Carga Histórica en Supabase
+                      {historicaSaving ? "Guardando..." : "Guardar Carga Histórica en Supabase"}
                     </button>
                   </div>
                 </div>
@@ -1768,7 +1868,7 @@ export default function SecretariaPanelPage() {
                     <History className="w-5 h-5 text-indigo-600" />
                     Historial Completo de Calificaciones Digitalizadas
                   </h3>
-                  <p className="text-xs text-gray-500">Registros de notas cargados para ciclos lectivos anteriores.</p>
+                  <p className="text-xs text-gray-500">Registros de notas guardados en el sistema ({registrosHistoricosList.length} registros).</p>
                 </div>
                 <div className="relative">
                   <Search className="w-4 h-4 absolute left-3 top-2.5 text-gray-400" />
@@ -1776,7 +1876,7 @@ export default function SecretariaPanelPage() {
                     type="text"
                     value={historicaSearch}
                     onChange={(e) => setHistoricaSearch(e.target.value)}
-                    placeholder="Buscar alumno o materia..."
+                    placeholder="Buscar alumno, DNI o materia..."
                     className="field-soft pl-9 text-xs py-1.5 w-64"
                   />
                 </div>
@@ -1787,43 +1887,99 @@ export default function SecretariaPanelPage() {
                   <thead className="bg-[#EEF5FA] text-[#0D2A3E] font-bold border-b border-gray-200">
                     <tr>
                       <th className="py-3 px-4">Estudiante</th>
-                      <th className="py-3 px-4">DNI</th>
-                      <th className="py-3 px-4">Ciclo Lectivo</th>
+                      <th className="py-3 px-3">DNI</th>
+                      <th className="py-3 px-3 text-center">Ciclo</th>
                       <th className="py-3 px-4">Materia / Asignatura</th>
-                      <th className="py-3 px-4 text-center">1? Cuat.</th>
-                      <th className="py-3 px-4 text-center">2? Cuat.</th>
-                      <th className="py-3 px-4 text-center">Nota Final</th>
-                      <th className="py-3 px-4 text-center">Valoración</th>
+                      <th className="py-3 px-3 text-center">Tramo</th>
+                      <th className="py-3 px-3 text-center">Valoración</th>
+                      <th className="py-3 px-3 text-center">Cursada</th>
+                      <th className="py-3 px-3 text-center">Intensif. / RIE</th>
+                      <th className="py-3 px-3 text-center">Nota Final</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 bg-white">
                     {registrosHistoricosList.length === 0 ? (
                       <tr>
-                        <td colSpan="8" className="py-8 text-center text-gray-400 font-bold">
+                        <td colSpan="9" className="py-8 text-center text-gray-400 font-bold">
                           No hay registros históricos cargados en el sistema.
                         </td>
                       </tr>
                     ) : (
                       registrosHistoricosList
                         .filter((r) => {
-                          const name = r.estudiantes ? r.estudiantes.apellido + " " + r.estudiantes.nombre : "";
+                          const q = historicaSearch.trim().toLowerCase();
+                          if (!q) return true;
+                          const name = r.estudiantes ? `${r.estudiantes.apellido || ""} ${r.estudiantes.nombre || ""}` : "";
+                          const dniStr = r.estudiantes?.dni ? String(r.estudiantes.dni) : "";
                           const matName = r.materias ? r.materias.nombre : "";
-                          return name.toLowerCase().includes(historicaSearch.toLowerCase()) || matName.toLowerCase().includes(historicaSearch.toLowerCase());
+                          return (
+                            name.toLowerCase().includes(q) ||
+                            dniStr.toLowerCase().includes(q) ||
+                            matName.toLowerCase().includes(q)
+                          );
                         })
-                        .map((r) => (
-                          <tr key={r.id} className="hover:bg-gray-50">
-                            <td className="py-3.5 px-4 font-bold text-[#0D2A3E]">
-                              {r.estudiantes ? r.estudiantes.apellido + ", " + r.estudiantes.nombre : "Estudiante Registrado"}
-                            </td>
-                            <td className="py-3.5 px-4 font-mono">{r.estudiantes ? r.estudiantes.dni : "-"}</td>
-                            <td className="py-3.5 px-4 font-bold text-indigo-700">{r.ciclo_lectivo || "2025"}</td>
-                            <td className="py-3.5 px-4 font-semibold text-gray-700">{r.materias ? r.materias.nombre : "Materia"}</td>
-                            <td className="py-3.5 px-4 text-center">{r.nota_q1 || "-"}</td>
-                            <td className="py-3.5 px-4 text-center">{r.nota_q2 || "-"}</td>
-                            <td className="py-3.5 px-4 text-center font-extrabold text-[#006384]">{r.nota_final || "-"}</td>
-                            <td className="py-3.5 px-4 text-center font-bold">{r.valoracion || "TEA"}</td>
-                          </tr>
-                        ))
+                        .map((r) => {
+                          const norm = normalizeCalificacion(r);
+                          const cuat = getMateriaCuatrimestre(r.materias || { nombre: r.materia_nombre, cuatrimestre: r.cuatrimestre });
+                          const tramoLabel = getTramoLabel(cuat);
+                          const cicloDisplay = r.ciclo_lectivo || (r.created_at ? new Date(r.created_at).getFullYear() : "2026");
+
+                          return (
+                            <tr key={r.id} className="hover:bg-gray-50">
+                              <td className="py-3.5 px-4 font-bold text-[#0D2A3E]">
+                                {r.estudiantes ? r.estudiantes.apellido + ", " + r.estudiantes.nombre : "Estudiante Registrado"}
+                              </td>
+                              <td className="py-3.5 px-3 font-mono">{r.estudiantes ? r.estudiantes.dni : "-"}</td>
+                              <td className="py-3.5 px-3 text-center font-bold text-indigo-700">{cicloDisplay}</td>
+                              <td className="py-3.5 px-4 font-semibold text-gray-700">{r.materias ? r.materias.nombre : "Materia"}</td>
+                              <td className="py-3.5 px-3 text-center">
+                                <span className={"inline-block px-2 py-0.5 rounded text-[10px] font-bold border whitespace-nowrap " + (
+                                  cuat === "Q1"
+                                    ? "bg-blue-50 text-blue-800 border-blue-200"
+                                    : cuat === "Q2"
+                                      ? "bg-amber-50 text-amber-800 border-amber-200"
+                                      : "bg-purple-50 text-purple-800 border-purple-200"
+                                )}>
+                                  {tramoLabel}
+                                </span>
+                              </td>
+                              <td className="py-3.5 px-3 text-center">
+                                {norm.valoracion ? (
+                                  <span className={"inline-block px-2 py-0.5 rounded font-bold text-[10px] " + (
+                                    norm.valoracion === "TEA"
+                                      ? "bg-emerald-100 text-emerald-800"
+                                      : norm.valoracion === "TEP"
+                                        ? "bg-amber-100 text-amber-800"
+                                        : "bg-red-100 text-red-800"
+                                  )}>
+                                    {norm.valoracion}
+                                  </span>
+                                ) : (
+                                  <span className="text-gray-300">-</span>
+                                )}
+                              </td>
+                              <td className="py-3.5 px-3 text-center font-semibold text-gray-700">
+                                {norm.nota !== null ? norm.nota : "-"}
+                              </td>
+                              <td className="py-3.5 px-3 text-center font-semibold text-amber-700">
+                                {norm.nota_rie !== null ? norm.nota_rie : "-"}
+                              </td>
+                              <td className="py-3.5 px-3 text-center font-extrabold">
+                                {norm.nota_final !== null ? (
+                                  <span className={"inline-block px-2 py-0.5 rounded-lg border " + (
+                                    norm.nota_final >= 7
+                                      ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+                                      : "text-red-700 bg-red-50 border-red-200"
+                                  )}>
+                                    {norm.nota_final}
+                                  </span>
+                                ) : (
+                                  <span className="text-gray-300">-</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
                     )}
                   </tbody>
                 </table>

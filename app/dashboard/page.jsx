@@ -39,27 +39,46 @@ export default function DashboardPage() {
   async function loadDashboardData() {
     setLoading(true);
     try {
-      const { data: estudiantes } = await supabase.from("estudiantes").select("*");
+      const [
+        { data: estudiantes },
+        { data: docentes },
+        inasistRes,
+        { data: cursos },
+        { data: alumnosCursos },
+        { data: materias },
+        { data: docenteMateria },
+        { data: asistencias },
+        { data: calificaciones }
+      ] = await Promise.all([
+        supabase.from("estudiantes").select("*"),
+        supabase.from("docentes").select("*"),
+        supabase
+          .from("inasistencias_docentes")
+          .select("*, docentes(nombre, apellido, dni, email)")
+          .order("created_at", { ascending: false })
+          .then((res) => res)
+          .catch((err) => {
+            console.warn("inasistencias_docentes query warning:", err);
+            return { data: [], error: err };
+          }),
+        supabase.from("cursos").select("*"),
+        supabase.from("alumnos_cursos").select("*"),
+        supabase.from("materias").select("*"),
+        supabase.from("docente_materia").select("*"),
+        supabase.from("asistencias").select("estudiante_id, estado, fecha"),
+        supabase.from("calificaciones").select("*")
+      ]);
+
       const activos = (estudiantes || []).filter(e => e.estado === "activo" || !e.estado);
       const countMatricula = activos.length;
 
-      const { data: docentes } = await supabase.from("docentes").select("*");
       let inasistData = [];
-      try {
-        const { data: iData, error: iErr } = await supabase
-          .from("inasistencias_docentes")
-          .select("*, docentes(nombre, apellido, dni, email)")
-          .order("created_at", { ascending: false });
-        if (!iErr && iData) inasistData = iData.filter(item => item.estado !== "Procesado / Archivado" && item.archivado !== true);
-      } catch (err) { console.warn("inasistencias_docentes query warning:", err); }
+      if (!inasistRes?.error && inasistRes?.data) {
+        inasistData = inasistRes.data.filter(item => item.estado !== "Procesado / Archivado" && item.archivado !== true);
+      }
       setInasistenciasDocentes(inasistData);
       const docentesActivosList = (docentes || []).filter(d => d.estado === "activo" || d.activo === true);
       const countDocentes = docentesActivosList.length;
-
-      const { data: cursos } = await supabase.from("cursos").select("*");
-      const { data: alumnosCursos } = await supabase.from("alumnos_cursos").select("*");
-      const { data: materias } = await supabase.from("materias").select("*");
-      const { data: docenteMateria } = await supabase.from("docente_materia").select("*");
 
       const totalMateriasCount = (materias || []).length;
       const materiasAsignadasCount = (docenteMateria || []).length;
@@ -72,7 +91,6 @@ export default function DashboardPage() {
         cursoMap[c.id] = { nombre: nombreCurso, turno: c.turno || "Noche" };
       });
 
-      const { data: asistencias } = await supabase.from("asistencias").select("estudiante_id, estado, fecha");
       let presencias = 0; let totalTomas = 0;
       const faltasPorEstudiante = {}; const mesFaltasMap = {};
 
@@ -94,7 +112,6 @@ export default function DashboardPage() {
       }
       const pctAsistencia = totalTomas > 0 ? parseFloat(((presencias / totalTomas) * 100).toFixed(1)) : 0;
 
-      const { data: calificaciones } = await supabase.from("calificaciones").select("*");
       const materiaNombreMap = {};
       (materias || []).forEach(m => { materiaNombreMap[m.id] = m.nombre; });
 
@@ -106,8 +123,8 @@ export default function DashboardPage() {
         let valNumeric = null;
         if (c.nota_final !== null && c.nota_final !== undefined && !isNaN(Number(c.nota_final))) valNumeric = Number(c.nota_final);
         else if (c.nota !== null && c.nota !== undefined && !isNaN(Number(c.nota))) valNumeric = Number(c.nota);
-        else if (c.valoracion) {
-          const vUpper = String(c.valoracion).toUpperCase();
+        else if (c.evaluacion_nombre || c.valoracion) {
+          const vUpper = String(c.evaluacion_nombre || c.valoracion).toUpperCase();
           if (vUpper.includes("TEA")) valNumeric = 9;
           else if (vUpper.includes("TEP")) valNumeric = 6;
           else if (vUpper.includes("TED")) valNumeric = 4;
